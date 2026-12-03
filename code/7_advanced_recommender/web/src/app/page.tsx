@@ -1,20 +1,14 @@
 'use client';
 
 import { IngredientDetails } from '../components/IngredientDetails';
-import { ReviewSummarySection } from '../components/ReviewSummarySection';
-import {
-  buildPolarityMap,
-  resolveSampleReviews,
-  type CoreSummaryKey,
-  type ReviewSummaryView,
-  type WearSummaryKey,
-} from '../components/reviewSummaryContract';
+import { EvidenceReviewList } from '../components/EvidenceReviewList';
+import { ProductModalHeader, ProductReviewScores, PRODUCT_TYPE_LABELS } from '../components/ProductModalSections';
 
 import { useState, useEffect, useMemo } from 'react';
 import { supabase, Product, Review, SkinType, SkinConcern, ShadeChoice, ApplicationMethod } from '@/lib/supabase';
 import { attributeEvidence, FEATURE_CONFIG, bestExplicitShadeOption, bestShadeOption, getCompatScore, hasCurrentProfile, searchProducts, selectRecommendations, shadeLineup } from '@/lib/recommendation';
 import { loadCatalog } from '@/lib/catalog';
-import { loadReviewSummaryCatalog, resolveReviewSummary, reviewSummaryEvidence, type ReviewSummaryCatalog, type ReviewSummaryItemKey } from '@/lib/review-summary';
+import { loadProductAiSummaryCatalog, resolveProductAiSummary, type ProductAiSummaryCatalog } from '@/lib/product-ai-summary';
 import Image from 'next/image';
 
 // ─── 상수 ──────────────────────────────────────────────────────────────────
@@ -98,12 +92,7 @@ function IngredientBadge({ level }: { level: string | null }) {
 }
 
 // ─── 컴포넌트: 상품 카드 ─────────────────────────────────────────────────────
-const productTypeLabels: Record<string, string> = {
-  cushion: '쿠션', liquid: '리퀴드 파운데이션', stick: '스틱 파운데이션',
-  tone_lotion: '톤로션/BB', concealer: '컨실러', primer: '프라이머/베이스',
-  shading: '쉐이딩', powder: '파우더/팩트',
-  foundation_unknown: '파운데이션 (제형 미확인)', lip: '립 메이크업',
-};
+const productTypeLabels = PRODUCT_TYPE_LABELS;
 
 function ProductCard({ product, skinType, userShade, onClick, rank }: {
   product: Product; skinType: SkinType; userShade: ShadeChoice | null;
@@ -390,16 +379,14 @@ function ProductModal({
   }>({ key: '', byId: new Map(), error: '' });
   const [wearScope, setWearScope] = useState('');
   const [openEvidence, setOpenEvidence] = useState<string | null>(null);
-  const [summaryCatalog, setSummaryCatalog] = useState<ReviewSummaryCatalog | null | undefined>(undefined);
-  const [summaryState, setSummaryState] = useState<{
-    key: string; product?: Product; byId?: ReadonlyMap<string, Review>;
-    views: Partial<Record<ReviewSummaryItemKey, ReviewSummaryView>>; error?: string;
-  }>({ key: '', views: {} });
+  const [aiSummaryCatalog, setAiSummaryCatalog] = useState<ProductAiSummaryCatalog | null>(null);
 
   useEffect(() => {
     let active = true;
-    loadReviewSummaryCatalog().then(value => { if (active) setSummaryCatalog(value); },
-      () => { if (active) setSummaryCatalog(null); });
+    loadProductAiSummaryCatalog().then(
+      catalog => { if (active) setAiSummaryCatalog(catalog); },
+      () => { if (active) setAiSummaryCatalog(null); },
+    );
     return () => { active = false; };
   }, []);
 
@@ -462,196 +449,46 @@ function ProductModal({
     return () => controller.abort();
   }, [evidenceIds, evidenceQueryKey, product.id]);
 
-  const loadingEvidence = evidenceIds.length > 0 && evidenceState.key !== evidenceQueryKey;
   const evidenceById = useMemo(
     () => (evidenceState.key === evidenceQueryKey ? evidenceState.byId : new Map<string, Review>()),
     [evidenceQueryKey, evidenceState],
   );
   const evidenceError = evidenceState.key === evidenceQueryKey ? evidenceState.error : '';
-  const summaryQueryKey = `${evidenceQueryKey}:${meta?.version ?? ''}:${meta?.input_hash ?? ''}`;
-
-  useEffect(() => {
-    if (loadingEvidence || summaryCatalog === undefined) return;
-    let active = true;
-    const keys = ['coverage', 'longevity', 'lightweight', 'naturalness', 'transfer_resistance', 'smoothness'] as const;
-    Promise.all(keys.map(async key => [key, await resolveReviewSummary({
-      product, key, scope: key === 'coverage' || key === 'longevity' || key === 'lightweight' ? '' : wearScope,
-      catalog: summaryCatalog, reviews: evidenceById,
-    })] as const)).then(entries => {
-      if (active) setSummaryState({ key: summaryQueryKey, product, byId: evidenceById, views: Object.fromEntries(entries) });
-    }, () => {
-      if (active) setSummaryState({ key: summaryQueryKey, product, byId: evidenceById, views: {}, error: '요약의 원문 일치 여부를 확인하지 못했습니다.' });
-    });
-    return () => { active = false; };
-  }, [evidenceById, loadingEvidence, product, summaryCatalog, summaryQueryKey, wearScope]);
-
-  const getSummary = (key: ReviewSummaryItemKey): ReviewSummaryView => {
-    const ready = summaryState.key === summaryQueryKey && summaryState.product === product && summaryState.byId === evidenceById;
-    const verified = ready ? summaryState.views[key] : undefined;
-    if (verified) return { ...verified, error: evidenceError || undefined };
-    const scope = key === 'coverage' || key === 'longevity' || key === 'lightweight' ? '' : wearScope;
-    const evidence = reviewSummaryEvidence(product, key, scope);
-    return { sentences: [], sourceLabel: '규칙 기반 리뷰 요약', sourceKind: 'rule_based',
-      totalEvidenceCount: evidence.total, sampleReviewIds: evidence.ids,
-      clearEvidenceCount: evidence.clearCount, mixedEvidenceCount: evidence.total - evidence.clearCount,
-      insufficient: evidence.clearCount < 3 || evidence.score == null,
-      loading: !ready && evidence.ids.length > 0, error: evidenceError || (ready ? summaryState.error : undefined),
-      message: ready && summaryState.error ? '요약을 확인하지 못했습니다. 아래 원문을 확인해 주세요.'
-        : evidence.ids.length ? '요약과 근거 원문의 일치 여부를 확인하고 있습니다.' : '이 항목을 요약할 원문 근거가 부족합니다.' };
-  };
+  const aiSummary = useMemo(
+    () => resolveProductAiSummary(aiSummaryCatalog, product.id),
+    [aiSummaryCatalog, product.id],
+  );
 
   const modalLineup = shadeLineup(product);
   const modalPick = bestShadeOption(product, userShade);
   const toggleEvidenceKey = (key: string) => setOpenEvidence(prev => (prev === key ? null : key));
-
-  // Kept dedicated for formulation evidence so it stays distinct from post-use review summaries.
-  const renderEvidence = (key: string, ids?: string[]) => {
-    const rawIds = ids ?? [];
-    if (!rawIds.length) return null;
-    if (loadingEvidence) {
-      return (
-        <div style={{ marginBottom: '10px' }}>
-          <p role="status" className="review-summary-status">근거 리뷰 {rawIds.length}건을 불러오는 중입니다...</p>
-        </div>
-      );
-    }
-    const { matchedReviews: found, requestedIds, missingCount } = resolveSampleReviews(
-      product.id,
-      rawIds,
-      evidenceById,
-      rawIds.length,
-    );
-    if (!found.length) {
-      return (
-        <div style={{ marginBottom: '10px' }}>
-          <p role="status" className="review-summary-status review-summary-status-warn">
-            {evidenceError || `연결된 근거 리뷰 ${requestedIds.length}건을 현재 상품 원문에서 확인하지 못했습니다.`}
-          </p>
-        </div>
-      );
-    }
-    const open = openEvidence === key;
-    return (
-      <div style={{ marginBottom: '10px' }}>
-        <button type="button" onClick={() => toggleEvidenceKey(key)} aria-expanded={open}
-          style={{ background: 'none', border: 'none', padding: '2px 0', color: '#a5b4fc', fontSize: '0.7rem', cursor: 'pointer' }}>
-          {open ? '근거 리뷰 닫기 ▲' : `근거 리뷰 ${found.length}건 보기 ▼`}
-        </button>
-        {missingCount > 0 && (
-          <p role="status" className="review-summary-status review-summary-status-warn">
-            연결된 {requestedIds.length}건 중 {missingCount}건은 원문에서 확인되지 않아 {found.length}건만 표시합니다.
-          </p>
-        )}
-        {open && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }}>
-            {found.map(r => (
-              <div key={r.id} style={{ padding: '8px 10px', borderRadius: '8px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border-color)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                  <StarRating rating={r.rating} />
-                  {r.skin_type && <span className="skin-tag">{r.skin_type}</span>}
-                </div>
-                <p style={{ fontSize: '0.78rem', lineHeight: 1.5, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'keep-all' }}>{r.content}</p>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    );
+  const handleWearScopeChange = (nextScope: string) => {
+    setWearScope(nextScope);
+    setOpenEvidence(null);
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-content" onClick={e => e.stopPropagation()}>
-        <div className="modal-header">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
-                <p style={{ fontSize: '0.72rem', color: '#a5b4fc', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{product.brand}</p>
-                <IngredientBadge level={currentProfile ? product.ingredient_level : null} />
-              </div>
-              <h2 style={{ fontSize: '1.15rem', fontWeight: 800, lineHeight: 1.3, marginBottom: '10px', overflowWrap: 'anywhere', wordBreak: 'keep-all' }}>{product.name}</h2>
-              <p>{productTypeLabels[product.product_type ?? ''] ?? '제형 미확인'}</p>
-              {meta?.formulation?.basis === 'seller_verified' && meta.formulation.source_url?.startsWith('https://image.oliveyoung.co.kr/') && (
-                <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>
-                  {meta.formulation.verified_fact}{' '}
-                  <a href={meta.formulation.source_url} target="_blank" rel="noopener noreferrer">판매자 상품 사진 보기</a>
-                </p>
-              )}
-              {renderEvidence('formulation', meta?.formulation?.evidence_review_ids)}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                <StarRating rating={product.star_rating || 0} />
-                <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>리뷰 {product.review_count?.toLocaleString()}개</span>
-                <span style={{ fontSize: '1.05rem', fontWeight: 800, background: 'var(--accent-gradient)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>
-                  {product.price == null ? '가격 정보 없음' : product.price.toLocaleString() + '원'}
-                </span>
-              </div>
-            </div>
-            <button type="button" onClick={onClose} aria-label="상품 상세 닫기" style={{ width: '34px', height: '34px', borderRadius: '10px', border: '1px solid var(--border-color)', background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', flexShrink: 0, fontSize: '1rem' }}>✕</button>
-          </div>
-        </div>
+        <ProductModalHeader
+          product={product}
+          aiSummary={aiSummary}
+          evidenceById={evidenceById}
+          openEvidence={openEvidence}
+          onToggleEvidence={toggleEvidenceKey}
+          onClose={onClose}
+        />
 
         <div className="modal-body">
-          <div style={{ marginBottom: '20px' }}>
-            <h3 style={{ fontSize: '0.9rem', fontWeight: 700, marginBottom: '12px' }}>📊 리뷰 표현 기반 점수</h3>
-            <p style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginBottom: 12 }}>분석 리뷰 {product.profile_metadata?.analyzed_count?.toLocaleString() ?? 0}개 · 점수는 수집된 리뷰의 사용 후 표현을 요약합니다. 근거가 부족한 항목은 정보 부족으로 표시합니다.</p>
-            {evidenceError && <p role="alert" style={{ fontSize: '0.72rem', color: '#f87171', marginBottom: 8 }}>{evidenceError}</p>}
-            {([['coverage', '커버력', '#a78bfa', product.coverage_score], ['longevity', '지속력', '#60a5fa', product.longevity_score], ['lightweight', '착용감', '#34d399', product.lightweight_score]] as [CoreSummaryKey, string, string, number | null][]).map(([key, label, color, value]) => {
-              const currentScore = currentProfile ? value : null;
-              const summary = getSummary(key);
-              return (
-                <div key={key} className="review-score-group">
-                  <ScoreBar label={label} value={currentScore} color={color} count={summary.totalEvidenceCount} />
-                  <ReviewSummarySection
-                    toggleKey={key}
-                    productId={product.id}
-                    itemLabel={label}
-                    summary={summary}
-                    evidenceById={evidenceById}
-                    open={openEvidence === key}
-                    onToggle={toggleEvidenceKey}
-                  />
-                </div>
-              );
-            })}
-          </div>
-
-          <section aria-label="자연스러움과 사용감 근거" style={{ marginBottom: 20 }}>
-            <h3 style={{ fontSize: '0.9rem', fontWeight: 700, marginBottom: 12 }}>화장 티·묻어남·들뜸에 대한 리뷰</h3>
-            <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: 12 }}>점수와 근거 수는 별개입니다. 명확한 근거가 3건 미만이면 정보 부족이며, 한 리뷰 안에서 평가가 엇갈리면 점수에서 제외합니다.</p>
-            <label style={{ display: 'block', fontSize: '0.78rem', marginBottom: 12 }}>
-              리뷰 범위
-              <select value={wearScope} onChange={event => { setWearScope(event.target.value); setOpenEvidence(null); }} style={{ display: 'block', width: '100%', maxWidth: '100%', minWidth: 0, marginTop: 6, padding: 8, background: '#171725', color: 'var(--text-primary)', border: '1px solid var(--border-color)', borderRadius: 8 }}>
-                <option value="">상품 전체 리뷰</option>
-                {Object.entries(meta?.option_wear ?? {}).map(([name, group]) => <option key={name} value={name}>{name} · {group.review_count}건</option>)}
-              </select>
-            </label>
-            {wearScope && <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: 12 }}>리뷰에 기록된 옵션명 그대로입니다. 과거 옵션이 포함되며 현재 판매 옵션·리뉴얼 전후와의 대응을 확인한 정보는 아닙니다. 추천 순위는 상품 전체 근거를 사용합니다.</p>}
-            {FEATURE_CONFIG.slice(0, 3).map(feature => {
-              const wearKey = feature.key as WearSummaryKey;
-              const entry = scopedWear?.[wearKey];
-              const scoreValue = entry && entry.evidence_count >= 3 ? entry.score : null;
-              const summary = getSummary(wearKey);
-              const polarityMap = buildPolarityMap(entry);
-              const toggleKey = wearScope ? `wear:${wearScope}:${wearKey}` : `wear:${wearKey}`;
-              return (
-                <div key={feature.key} className="review-score-group">
-                  <ScoreBar label={feature.label} value={scoreValue} count={entry?.evidence_count ?? 0} color={feature.color} />
-                  <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>전체 자동 분류 · 긍정 {entry?.positive_count ?? 0}건 · 부정 {entry?.negative_count ?? 0}건 · 리뷰 안 평가 엇갈림 {entry?.mixed_count ?? 0}건</p>
-                  <ReviewSummarySection
-                    toggleKey={toggleKey}
-                    productId={product.id}
-                    itemLabel={feature.label}
-                    summary={summary}
-                    evidenceById={evidenceById}
-                    open={openEvidence === toggleKey}
-                    onToggle={toggleEvidenceKey}
-                    polarityByReviewId={summary.status === 'ready' || summary.status === 'insufficient' ? polarityMap : undefined}
-                    scopeLabel={wearScope || undefined}
-                  />
-                </div>
-              );
-            })}
-          </section>
+          <ProductReviewScores
+            product={product}
+            wearScope={wearScope}
+            onWearScopeChange={handleWearScopeChange}
+            evidenceById={evidenceById}
+            evidenceError={evidenceError}
+            openEvidence={openEvidence}
+            onToggleEvidence={toggleEvidenceKey}
+          />
 
           <div style={{ marginBottom: '20px', padding: '14px', borderRadius: '12px', background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border-color)' }}>
             <h3 style={{ fontSize: '0.9rem', fontWeight: 700, marginBottom: '12px' }}>🧬 같은 피부타입 구매자의 평점 지표</h3>
@@ -668,7 +505,14 @@ function ProductModal({
               {product.suitable_concerns.map(c => (
                 <div key={c} style={{ marginBottom: '6px' }}>
                   <div style={{ marginBottom: '4px' }}><span className="skin-tag">{CONCERN_LABEL[c as SkinConcern] ?? c}</span></div>
-                  {renderEvidence('concern:' + c, meta?.concern_evidence_ids?.[c])}
+                  <EvidenceReviewList
+                    toggleKey={'concern:' + c}
+                    productId={product.id}
+                    ids={meta?.concern_evidence_ids?.[c]}
+                    evidenceById={evidenceById}
+                    open={openEvidence === 'concern:' + c}
+                    onToggle={toggleEvidenceKey}
+                  />
                 </div>
               ))}
             </div>
